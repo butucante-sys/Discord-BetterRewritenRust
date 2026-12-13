@@ -1,0 +1,6 @@
+[submodule "phoenix-installer"]
+	path = phoenix-installer
+	url = https://github.com/ArthurSimin/phoenix-installer.git
+[submodule "sunbird"]
+	path = sunbird
+	url = https://github.com/sunbird-tools/sunbird.git
