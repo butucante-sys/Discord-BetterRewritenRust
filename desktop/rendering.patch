@@ -1,0 +1,992 @@
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index 73f11b9..9bfa345 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -160,6 +160,14 @@ impl RenderedAccessory {
+          icons: self.icons.clone(),
+       }
+    }
++
++   fn piece_ref(&self) -> gpui::PieceRef<'_> {
++      gpui::PieceRef {
++         text:  &self.text,
++         color: self.color,
++         icons: &self.icons,
++      }
++   }
+ }
+
+ /// `glyph`'s frames registered for drawing, or `None` when none is drawable.
+@@ -188,14 +196,14 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
+ enum CacheEntry {
+    /// What the previous render drew, shown until this one settles so a
+    /// re-render never draws the row bare for a frame.
+-   Pending(Vec<RenderedAccessory>),
++   Pending(Arc<[RenderedAccessory]>),
+    /// What JS plugins drew, shown while the worker asks wasm decorators.
+-   Partial(Vec<RenderedAccessory>),
+-   Ready(Vec<RenderedAccessory>),
++   Partial(Arc<[RenderedAccessory]>),
++   Ready(Arc<[RenderedAccessory]>),
+ }
+
+ impl CacheEntry {
+-   fn shown(&self) -> &[RenderedAccessory] {
++   fn shown(&self) -> &Arc<[RenderedAccessory]> {
+       match self {
+          Self::Pending(items) | Self::Partial(items) | Self::Ready(items) => items,
+       }
+@@ -257,7 +265,7 @@ pub fn redecorate(message_id: Option<u64>) {
+    // Wasm decorators only answer on the worker, so dropping the entry drew
+    // the row bare until it did (a one-frame flicker on each redecorate).
+    let queued = CACHE.write().is_ok_and(|mut map| {
+-      let Some(shown) = map.get(id).map(|entry| entry.shown().to_vec()) else {
++      let Some(shown) = map.get(id).map(|entry| Arc::clone(entry.shown())) else {
+          return false;
+       };
+       map.insert(id, CacheEntry::Pending(shown));
+@@ -292,7 +300,7 @@ pub fn clear_cache() {
+ /// An explicit update supersedes the previous render and its promises.
+ pub fn begin_render(message_id: u64) -> Option<u64> {
+    let mut map = CACHE.write().ok()?;
+-   let shown = map.get(message_id).map_or_else(Vec::new, |entry| entry.shown().to_vec());
++   let shown = map.get(message_id).map_or_else(Arc::default, |entry| Arc::clone(entry.shown()));
+    map.insert(message_id, CacheEntry::Pending(shown));
+    map.revision(message_id)
+ }
+@@ -317,7 +325,12 @@ fn publish(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> boo
+ }
+
+ fn settled(mut items: Vec<RenderedAccessory>, wasm_after: bool) -> CacheEntry {
+-   items.sort_by_key(|a| a.priority);
++   let items = if items.is_empty() {
++      Arc::default()
++   } else {
++      items.sort_by_key(|a| a.priority);
++      items.into()
++   };
+    if wasm_after { CacheEntry::Partial(items) } else { CacheEntry::Ready(items) }
+ }
+
+@@ -343,15 +356,22 @@ pub fn add_resolved(
+    revision: u64,
+    sync: impl FnOnce() -> Vec<RenderedAccessory>,
+ ) {
+-   let pending = CACHE
+-      .read()
+-      .is_ok_and(|map| matches!(map.get(message_id), Some(CacheEntry::Pending(_))));
++   let pending = {
++      let Ok(map) = CACHE.read() else { return };
++      if map.revision(message_id) != Some(revision) {
++         return;
++      }
++      matches!(map.get(message_id), Some(CacheEntry::Pending(_)))
++   };
+    let sync = if pending { sync() } else { Vec::new() };
+    let wasm_after = pending && wasm_active();
+    let changed = CACHE.write().is_ok_and(|mut map| {
++      if map.revision(message_id) != Some(revision) {
++         return false;
++      }
+       let (mut items, partial) = match map.get(message_id) {
+-         Some(CacheEntry::Ready(items)) => (items.clone(), false),
+-         Some(CacheEntry::Partial(items)) => (items.clone(), true),
++         Some(CacheEntry::Ready(items)) => (items.to_vec(), false),
++         Some(CacheEntry::Partial(items)) => (items.to_vec(), true),
+          Some(CacheEntry::Pending(_)) => (sync, wasm_after),
+          None => return false,
+       };
+@@ -442,30 +462,22 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
+    })
+ }
+
+-fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedAccessory>> {
+-   let in_header = crate::headers::has_header(message_id);
+-   let cached = || {
+-      let items = CACHE
+-         .read()
+-         .ok()?
+-         .get(message_id)?
+-         .shown()
+-         .iter()
+-         .filter(|item| !(in_header && item.header))
+-         .cloned()
+-         .collect::<Vec<_>>();
+-      (!items.is_empty()).then_some(items)
++fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Arc<[RenderedAccessory]>> {
++   let cached = |entry: &CacheEntry| {
++      let items = entry.shown();
++      (!items.is_empty()).then(|| Arc::clone(items))
+    };
+-   if CACHE.read().is_ok_and(|map| map.contains_key(message_id)) {
+-      return cached();
++   if let Some(entry) = CACHE.read().ok()?.get(message_id) {
++      return cached(entry);
+    }
+-   let revision = CACHE.write().ok().and_then(|mut map| {
+-      if map.contains_key(message_id) {
+-         return None;
++   let revision = {
++      let mut map = CACHE.write().ok()?;
++      if let Some(entry) = map.get(message_id) {
++         return cached(entry);
+       }
+-      map.insert(message_id, CacheEntry::Pending(Vec::new()));
+-      map.revision(message_id)
+-   })?;
++      map.insert(message_id, CacheEntry::Pending(Arc::default()));
++      map.revision(message_id)?
++   };
+    let Some(items) = render_now(&SLOW, |engine| {
+       crate::js::ui::render_accessories(engine, message_id, revision)
+    }) else {
+@@ -477,7 +489,7 @@ fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedA
+    if publish(message_id, items, revision) && tinted {
+       render.redraw_tint();
+    }
+-   cached()
++   cached(CACHE.read().ok()?.get(message_id)?)
+ }
+
+ /// Whether message accessories took too long to render inline.
+@@ -843,33 +855,30 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
+       return;
+    }
+
+-   let Some(items) = lookup_cached(message_id, render) else {
++   let in_header = crate::headers::has_header(message_id);
++   let Some(cached) = lookup_cached(message_id, render) else {
+       return;
+    };
+
+-   let tint = items.iter().rev().find_map(|item| item.tint);
++   let items = cached.iter().filter(|item| !(in_header && item.header));
++   let tint = items.clone().rev().find_map(|item| item.tint);
+    // A message without a header draws its `message-header` pieces as one row,
+    // icons included, under the content.
+-   let (header, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.header);
+-   let header = header.iter().map(RenderedAccessory::piece).collect::<Vec<_>>();
+-   let lines = rest
+-      .into_iter()
+-      .filter(|item| !item.text.is_empty())
+-      .map(|item| {
+-         gpui::Line {
+-            text:   item.text,
+-            color:  item.color,
+-            markup: item.markup,
+-         }
+-      })
+-      .collect::<Vec<_>>();
+-   if lines.is_empty() && header.is_empty() && tint.is_none() {
+-      return;
+-   }
++   let header = items
++      .clone()
++      .filter(|item| item.header)
++      .map(RenderedAccessory::piece_ref);
++   let lines = items
++      .filter(|item| !item.header && !item.text.is_empty())
++      .map(|item| gpui::Line {
++         text:   &item.text,
++         color:  item.color,
++         markup: item.markup.as_deref(),
++      });
+
+    let _ = std::panic::catch_unwind(|| {
+       gpui::with_app(render.app, || {
+-         gpui::wrap_with_accessories(sret, &header, message_id, &lines, tint);
++         gpui::wrap_with_accessories(sret, header, message_id, lines, tint);
+       });
+    });
+ }
+@@ -1033,6 +1042,35 @@ unsafe extern "C" fn optimistic_delete_detour<const N: usize>(
+ mod tests {
+    use super::*;
+
++   #[test]
++   fn empty_results_share_the_same_allocation() {
++      let ready = settled(Vec::new(), false);
++      let partial = settled(Vec::new(), true);
++      assert!(ready.shown().is_empty());
++      assert!(Arc::ptr_eq(ready.shown(), partial.shown()));
++   }
++
++   #[test]
++   fn superseded_promise_does_not_rerender_plugins() {
++      let id = u64::MAX;
++      let old_revision = begin_render(id).unwrap();
++      let revision = begin_render(id).unwrap();
++      let item = RenderedAccessory {
++         priority: 0,
++         text:     String::new(),
++         color:    None,
++         tint:     None,
++         icons:    Vec::new(),
++         side:     Side::Start,
++         header:   false,
++         markup:   None,
++      };
++
++      add_resolved(id, item, old_revision, || panic!("superseded plugin was rerendered"));
++      assert!(is_current(id, revision));
++      CACHE.write().unwrap().remove(id);
++   }
++
+    #[test]
+    fn argb_to_rgba_preserves_channels_and_alpha() {
+       assert_eq!(argb_to_rgba(0xFFF2_3F43), 0xF23F_43FF);
+diff --git a/crates/runtime-desktop/src/frames.rs b/crates/runtime-desktop/src/frames.rs
+index 6998b39..a3c5928 100644
+--- a/crates/runtime-desktop/src/frames.rs
++++ b/crates/runtime-desktop/src/frames.rs
+@@ -3,6 +3,10 @@
+ //! draw asks for another frame, and runs a pump thread to restart stalled
+ //! frames.
+
++#[cfg(all(x86_desktop, windows))]
++#[path = "frame_pacing.rs"]
++mod frame_pacing;
++
+ #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+ pub use imp::{
+    available,
+@@ -44,8 +48,9 @@ mod imp {
+             Ordering,
+          },
+       },
+-      time::Duration,
+    };
++   #[cfg(not(windows))]
++   use std::time::Duration;
+    #[cfg(windows)]
+    use std::{
+       sync::atomic::AtomicU64,
+@@ -59,6 +64,12 @@ mod imp {
+       Os,
+    };
+
++   #[cfg(windows)]
++   use super::frame_pacing::{
++      STALLED_MS,
++      next_check_delay,
++   };
++
+    static FOUND: OnceLock<WindowFrames> = OnceLock::new();
+    static ANIMATING: AtomicBool = AtomicBool::new(false);
+    static PUMPING: AtomicBool = AtomicBool::new(false);
+@@ -67,20 +78,9 @@ mod imp {
+    /// The entry that runs `gpui::Window::present`, once hooked.
+    static PRESENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+-   /// How often the frame thread looks, about 60 times a second.
++   /// Wayland needs timer requests while its compositor frame chain stalls.
++   #[cfg(not(windows))]
+    const TICK: Duration = Duration::from_millis(16);
+-   /// How long GPUI's own frames may leave the window still before the frame
+-   /// thread asks for one, in milliseconds. GPUI presents at least 30 times a
+-   /// second while `needs_present` is armed, even without focus.
+-   #[cfg(windows)]
+-   const STALLED_MS: u64 = 100;
+-   /// After this long without a drawn frame, in milliseconds, Discord is
+-   /// minimized or hidden and draws nothing however often it's asked, so the
+-   /// frame thread only looks every [`IDLE_TICK`].
+-   #[cfg(windows)]
+-   const IDLE_MS: u64 = 2000;
+-   #[cfg(windows)]
+-   const IDLE_TICK: Duration = Duration::from_millis(250);
+    #[cfg(windows)]
+    static DRAWN_AT: AtomicU64 = AtomicU64::new(0);
+    #[cfg(windows)]
+@@ -289,7 +289,7 @@ mod imp {
+                #[cfg(windows)]
+                let (stalled, tick) = (
+                   still >= STALLED_MS,
+-                  if still >= IDLE_MS { IDLE_TICK } else { TICK },
++                  next_check_delay(still),
+                );
+                #[cfg(not(windows))]
+                let (stalled, tick) = (true, TICK);
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index b662711..3a0af1e 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -483,10 +483,11 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
+ /// The icons the header decorations drew for `message_id`'s author.
+ #[cfg(arm64_desktop)]
+ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
++   let now = crate::gpui::now_ms();
+    drawn_for_message(message_id)
+       .into_iter()
+       .flat_map(|item| item.icons)
+-      .map(|icon| (icon.path(), icon.color))
++      .filter_map(|icon| icon.path_at(now).map(|path| (path, icon.color)))
+       .collect()
+ }
+
+@@ -621,6 +622,7 @@ fn append_drawn(
+    // SVG leaves keep none, so icons right after any text get a space first.
+    let mut after_text = false;
+    let mut first = true;
++   let mut frame_now = None;
+    for item in drawn {
+       if let Some(fns) = &symbols.text
+          && (first || after_text)
+@@ -653,7 +655,10 @@ fn append_drawn(
+                item
+                   .icons
+                   .into_iter()
+-                  .map(|icon| (icon.path(), icon.color))
++                  .filter_map(|icon| {
++                     let now = *frame_now.get_or_insert_with(crate::gpui::now_ms);
++                     icon.path_at(now).map(|path| (path, icon.color))
++                  })
+                   .collect(),
+             )
+          },
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index d4f38d5..1f8c64b 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -964,12 +964,13 @@ mod arm64 {
+       }
+       match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
+          Ok(Some(drawn)) => {
++            let now = crate::gpui::now_ms();
+             crate::headers::arm64::append_icons_to(
+                row,
+                drawn
+                   .into_iter()
+                   .flat_map(|item| item.icons)
+-                  .map(|icon| (icon.path(), icon.color))
++                  .filter_map(|icon| icon.path_at(now).map(|path| (path, icon.color)))
+                   .collect(),
+                super::ICON_SIZE,
+             )
+diff --git a/crates/runtime-desktop/src/message.rs b/crates/runtime-desktop/src/message.rs
+index 2c185b2..1f24191 100644
+--- a/crates/runtime-desktop/src/message.rs
++++ b/crates/runtime-desktop/src/message.rs
+@@ -7,7 +7,7 @@
+ //! keeps Phoenix's field order, and Discord's own drop glue frees it.
+
+ use std::{
+-   fmt::Write as _,
++   io::Write as _,
+    panic::{
+       self,
+       AssertUnwindSafe,
+@@ -89,9 +89,9 @@ pub unsafe fn json(message: *const u8, id: u64) -> Option<String> {
+       if !first_is_id(value, bucket, &id) {
+          return None;
+       }
+-      let mut out = String::new();
++      let mut out = Vec::new();
+       write_value(&mut out, value, bucket, 0)?;
+-      Some(out)
++      String::from_utf8(out).ok()
+    }))
+    .ok()
+    .flatten();
+@@ -176,20 +176,20 @@ fn decode_bucket(value: *const u8, id: &str) -> Option<Bucket> {
+       .find(|&bucket| first_is_id(value, bucket, id))
+ }
+
+-fn write_value(out: &mut String, value: *const u8, bucket: Bucket, depth: usize) -> Option<()> {
++fn write_value(out: &mut Vec<u8>, value: *const u8, bucket: Bucket, depth: usize) -> Option<()> {
+    if depth > MAX_DEPTH {
+       return None;
+    }
+    let tag = word(value);
+    let body = value.wrapping_add(8);
+    match tag.checked_sub(NICHE) {
+-      Some(0) => out.push_str("null"),
++      Some(0) => out.extend_from_slice(b"null"),
+       // SAFETY: a `Bool` keeps its byte right after the tag.
+       Some(1) => {
+-         out.push_str(if unsafe { *body } == 0 {
+-            "false"
++         out.extend_from_slice(if unsafe { *body } == 0 {
++            b"false"
+          } else {
+-            "true"
++            b"true"
+          });
+       },
+       Some(2) => {
+@@ -200,17 +200,20 @@ fn write_value(out: &mut String, value: *const u8, bucket: Bucket, depth: usize)
+             0 => write!(out, "{payload}").ok()?,
+             #[expect(clippy::cast_possible_wrap, reason = "NegInt holds an i64")]
+             1 => write!(out, "{}", payload as i64).ok()?,
+-            2 => out.push_str(&serde_json::Number::from_f64(f64::from_bits(payload))?.to_string()),
++            2 => {
++               let number = serde_json::Number::from_f64(f64::from_bits(payload))?;
++               serde_json::to_writer(&mut *out, &number).ok()?;
++            },
+             _ => return None,
+          }
+       },
+-      Some(3) => out.push_str(&serde_json::to_string(text(body)?).ok()?),
++      Some(3) => serde_json::to_writer(&mut *out, text(body)?).ok()?,
+       Some(4) => {
+          let (items, len) = vec(body)?;
+-         out.push('[');
++         out.push(b'[');
+          for index in 0..len {
+             if index > 0 {
+-               out.push(',');
++               out.push(b',');
+             }
+             write_value(
+                out,
+@@ -219,22 +222,22 @@ fn write_value(out: &mut String, value: *const u8, bucket: Bucket, depth: usize)
+                depth + 1,
+             )?;
+          }
+-         out.push(']');
++         out.push(b']');
+       },
+       Some(_) => return None,
+       None => {
+          let (entries, len) = vec(value)?;
+-         out.push('{');
++         out.push(b'{');
+          for index in 0..len {
+             let entry = entries.wrapping_add(index * BUCKET_SIZE);
+             if index > 0 {
+-               out.push(',');
++               out.push(b',');
+             }
+-            out.push_str(&serde_json::to_string(text(entry.wrapping_add(bucket.key))?).ok()?);
+-            out.push(':');
++            serde_json::to_writer(&mut *out, text(entry.wrapping_add(bucket.key))?).ok()?;
++            out.push(b':');
+             write_value(out, entry.wrapping_add(bucket.value), bucket, depth + 1)?;
+          }
+-         out.push('}');
++         out.push(b'}');
+       },
+    }
+    Some(())
+diff --git a/crates/runtime-desktop/src/notices.rs b/crates/runtime-desktop/src/notices.rs
+index a658dac..db3481c 100644
+--- a/crates/runtime-desktop/src/notices.rs
++++ b/crates/runtime-desktop/src/notices.rs
+@@ -11,9 +11,9 @@ use std::{
+       Condvar,
+       Mutex,
+       MutexGuard,
++      OnceLock,
+       PoisonError,
+       atomic::{
+-         AtomicBool,
+          AtomicU64,
+          Ordering,
+       },
+@@ -24,14 +24,17 @@ use std::{
+    },
+ };
+
+-use crate::gpui::{
+-   self,
+-   BtnSize,
+-   BtnVariant,
+-   RawDiv,
+-   RcFnVtbl,
+-   argb_to_hsla,
+-   gpui_px,
++use crate::{
++   gpui::{
++      self,
++      BtnSize,
++      BtnVariant,
++      RawDiv,
++      RcFnVtbl,
++      argb_to_hsla,
++      gpui_px,
++   },
++   mana_theme::{SunbirdPalette, color_to_argb, color_to_hsla, sunbird_palette},
+ };
+
+ pub const DURATION: Duration = Duration::from_secs(5);
+@@ -44,6 +47,9 @@ const WIDTH: f32 = 400.0;
+ /// While a banner has three buttons, which don't fit in [`WIDTH`].
+ const WIDE: f32 = 460.0;
+ const MARGIN: f32 = 16.0;
++const ENTRANCE: Duration = Duration::from_millis(160);
++/// Countdown bars move only a few pixels between ticks at this rate.
++const PROGRESS_TICK: Duration = Duration::from_millis(34);
+ /// Whole-window redraws are expensive on builds without GPUI frame scheduling.
+ const FALLBACK_TICK: Duration = Duration::from_millis(250);
+
+@@ -121,14 +127,14 @@ impl Notice {
+ }
+
+ struct Shown {
+-   id:     u64,
+-   notice: Arc<Notice>,
+-   /// Set when it first shows, so a banner waiting behind the shown ones keeps
+-   /// its whole duration.
+-   until:  Option<Instant>,
++   id:      u64,
++   notice:  Arc<Notice>,
++   /// Starts the animation and countdown when the banner first shows.
++   entered: Option<Instant>,
++   until:   Option<Instant>,
+ }
+
+-static READY: AtomicBool = AtomicBool::new(false);
++static NATIVE_ANIMATION: OnceLock<bool> = OnceLock::new();
+ static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
+ /// Wakes [`expire`] when a banner starts counting down.
+ static WAKE: Condvar = Condvar::new();
+@@ -140,7 +146,7 @@ fn shown() -> MutexGuard<'static, Vec<Shown>> {
+ /// Turns banners on once the overlay hook is in, and sends Sunbird's own
+ /// toasts and notifications to them.
+ pub fn enable(native_animation: bool) {
+-   if READY.swap(true, Ordering::AcqRel) {
++   if NATIVE_ANIMATION.set(native_animation).is_err() {
+       return;
+    }
+    std::thread::spawn(move || expire(native_animation));
+@@ -153,7 +159,7 @@ pub fn enable(native_animation: bool) {
+ /// which a check at startup can beat. `None` when they still can't.
+ pub fn show_when_ready(notice: Notice, wait: Duration) -> Option<u64> {
+    let until = Instant::now() + wait;
+-   while !READY.load(Ordering::Acquire) && Instant::now() < until {
++   while NATIVE_ANIMATION.get().is_none() && Instant::now() < until {
+       std::thread::sleep(Duration::from_millis(250));
+    }
+    show(notice)
+@@ -164,15 +170,14 @@ pub fn show_when_ready(notice: Notice, wait: Duration) -> Option<u64> {
+ pub fn show(notice: Notice) -> Option<u64> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+-   if !READY.load(Ordering::Acquire) {
+-      return None;
+-   }
++   NATIVE_ANIMATION.get()?;
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    {
+       let mut shown = shown();
+       shown.push(Shown {
+          id,
+          notice: Arc::new(notice),
++         entered: None,
+          until: None,
+       });
+       let extra = shown.len().saturating_sub(MAX_KEPT);
+@@ -189,20 +194,21 @@ pub fn show(notice: Notice) -> Option<u64> {
+    reason = "the condvar waits take the guard"
+ )]
+ fn expire(native_animation: bool) {
+-   let mut animate_at = None;
++   let tick = if native_animation { PROGRESS_TICK } else { FALLBACK_TICK };
++   let mut progress_at = None;
+    loop {
+       let mut shown = shown();
+       let now = Instant::now();
+       let before = shown.len();
+       shown.retain(|shown| shown.until.is_none_or(|until| until > now));
+       let waiting = shown.len().saturating_sub(MAX_SHOWN);
+-      if !native_animation && shown[waiting..].iter().any(|shown| shown.until.is_some()) {
+-         animate_at.get_or_insert(now + FALLBACK_TICK);
++      if shown[waiting..].iter().any(|shown| shown.until.is_some()) {
++         progress_at.get_or_insert(now + tick);
+       } else {
+-         animate_at = None;
++         progress_at = None;
+       }
+-      if shown.len() != before || animate_at.is_some_and(|at| at <= now) {
+-         animate_at = None;
++      if shown.len() != before || progress_at.is_some_and(|at| at <= now) {
++         progress_at = None;
+          drop(shown);
+          crate::modal::refresh_overlays();
+          continue;
+@@ -210,7 +216,7 @@ fn expire(native_animation: bool) {
+       let next = shown
+          .iter()
+          .filter_map(|shown| shown.until)
+-         .chain(animate_at)
++         .chain(progress_at)
+          .min();
+       drop(match next {
+          Some(until) => {
+@@ -225,8 +231,7 @@ fn expire(native_animation: bool) {
+ }
+
+ pub fn dismiss(id: u64) {
+-   shown().retain(|shown| shown.id != id);
+-   crate::modal::refresh_overlays();
++   remove_where(|shown| shown.id == id);
+ }
+
+ pub fn is_shown(id: u64) -> bool {
+@@ -235,11 +240,16 @@ pub fn is_shown(id: u64) -> bool {
+
+ /// Drops the banners `plugin` sent.
+ pub fn remove_plugin(plugin: &str) {
++   remove_where(|shown| shown.notice.source == plugin);
++}
++
++fn remove_where(mut matches: impl FnMut(&Shown) -> bool) {
+    let mut shown = shown();
+    let before = shown.len();
+-   shown.retain(|shown| shown.notice.source != plugin);
++   shown.retain(|shown| !matches(shown));
+    if shown.len() != before {
+       drop(shown);
++      WAKE.notify_one();
+       crate::modal::refresh_overlays();
+    }
+ }
+@@ -341,8 +351,7 @@ unsafe fn close_press(
+
+ /// Ends `header` with a plain `×` that closes banner `id`, light enough to keep
+ /// the header as tall as its text.
+-fn push_close(header: RawDiv, id: u64) -> Option<RawDiv> {
+-   let muted = crate::mana_theme::color_to_argb(crate::mana_theme::sunbird_palette().text_muted);
++fn push_close(header: RawDiv, id: u64, muted: u32) -> Option<RawDiv> {
+    let mut cross = text("\u{d7}", muted, 20.0)?;
+    gpui::style_div(&mut cross, |s| {
+       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
+@@ -354,32 +363,21 @@ fn push_close(header: RawDiv, id: u64) -> Option<RawDiv> {
+
+ /// How many banners wait behind the shown ones, in a pill on the right styled
+ /// like the cards, so it stays readable over chat and pictures.
+-fn waiting_pill(waiting: usize) -> Option<RawDiv> {
+-   let pal = crate::mana_theme::sunbird_palette();
+-   let mut pill = text(
+-      &format!("+{waiting} more"),
+-      crate::mana_theme::color_to_argb(pal.text_muted),
+-      12.0,
+-   )?;
++fn waiting_pill(waiting: usize, pal: &SunbirdPalette) -> Option<RawDiv> {
++   let mut pill = text(&format!("+{waiting} more"), color_to_argb(pal.text_muted), 12.0)?;
+    gpui::style_div(&mut pill, |s| {
+       s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(2.0));
+       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(8.0));
+       s.lengths(&s.at.corner_radii, gpui_px(10.0));
+       s.lengths(&s.at.border_widths, gpui_px(1.0));
+-      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(pal.border, None));
+-      s.solid_background(surface());
++      s.hsla(s.at.border_color, color_to_hsla(pal.border, None));
++      s.solid_background(color_to_hsla(pal.bg_code, Some(0.98)));
+    });
+    // An empty first child pushes the pill to the right.
+    let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
+    Some(gpui::push_div(row, pill))
+ }
+
+-/// Banners sit on the theme's darkest base, as Discord's own popouts do,
+-/// rather than its raised surface, which reads as gray against dark themes.
+-fn surface() -> [f32; 4] {
+-   crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().bg_code, Some(0.98))
+-}
+-
+ fn text(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
+    let mut div = gpui::raw_div()?;
+    gpui::style_div(&mut div, |s| {
+@@ -393,13 +391,15 @@ fn text(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
+
+ /// One banner. Button IDs go by `slot`, so they stay a handful however many
+ /// banners come and go.
+-fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<RawDiv> {
++fn banner(
++   slot: usize,
++   id: u64,
++   notice: &Notice,
++   left: Option<f32>,
++   opacity: f32,
++   pal: &SunbirdPalette,
++) -> Option<RawDiv> {
+    const ALIGN_START: u8 = 2;
+-   let pal = crate::mana_theme::sunbird_palette();
+-   let accent_hsla = notice.accent.map_or_else(
+-      || crate::mana_theme::color_to_hsla(pal.accent, None),
+-      argb_to_hsla,
+-   );
+
+    // Mana's own title and subtitle, the only text Discord draws bold.
+    let mut words = gpui::raw_div()?;
+@@ -433,18 +433,18 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
+    } else {
+       heading = gpui::push_div(heading, words);
+    }
+-   heading = push_close(heading, id)?;
++   heading = push_close(heading, id, color_to_argb(pal.text_muted))?;
+
+    let mut card = gpui::v_stack(12.0)?;
+    gpui::style_div(&mut card, |s| {
+       s.lengths(&s.at.padding, gpui_px(16.0));
+-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
++      s.lengths(&s.at.corner_radii, gpui_px(12.0));
++      if opacity < 1.0 {
++         s.float(s.at.opacity, opacity);
++      }
+       s.lengths(&s.at.border_widths, gpui_px(1.0));
+-      s.hsla(
+-         s.at.border_color,
+-         crate::mana_theme::color_to_hsla(pal.border, Some(0.5)),
+-      );
+-      s.solid_background(surface());
++      s.hsla(s.at.border_color, color_to_hsla(pal.border, Some(0.5)));
++      s.solid_background(color_to_hsla(pal.bg_code, Some(0.98)));
+    });
+    card = gpui::push_div(card, heading);
+    if notice.pressable
+@@ -486,18 +486,64 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
+    }
+    // What is left of a timed banner, shrinking toward its close.
+    if let Some(left) = left {
++      let accent = notice.accent.map_or_else(|| color_to_hsla(pal.accent, None), argb_to_hsla);
+       let mut bar = gpui::raw_div()?;
+       gpui::style_div(&mut bar, |s| {
+          s.length(s.at.size[0], gpui::fraction(left));
+          s.length(s.at.size[1], gpui_px(3.0));
+          s.lengths(&s.at.corner_radii, gpui_px(2.0));
+-         s.solid_background(accent_hsla);
++         s.solid_background(accent);
+       });
+       card = gpui::push_div(card, bar);
+    }
+    Some(card)
+ }
+
++fn entrance_opacity(elapsed: Duration) -> f32 {
++   let progress = (elapsed.as_secs_f32() / ENTRANCE.as_secs_f32()).min(1.0);
++   0.55 + 0.45 * progress * progress * (3.0 - 2.0 * progress)
++}
++
++struct VisibleBanner {
++   id:      u64,
++   notice:  Arc<Notice>,
++   left:    Option<f32>,
++   opacity: f32,
++}
++
++fn snapshot(
++   shown: &mut [Shown],
++   now: Instant,
++   native_animation: bool,
++) -> ([Option<VisibleBanner>; MAX_SHOWN], bool) {
++   let waiting = shown.len().saturating_sub(MAX_SHOWN);
++   let mut started = false;
++   let mut up = [const { None }; MAX_SHOWN];
++   for (slot, entry) in up.iter_mut().zip(&mut shown[waiting..]) {
++      let entered = *entry.entered.get_or_insert_with(|| {
++         entry.until = entry.notice.duration.and_then(|duration| now.checked_add(duration));
++         started |= entry.until.is_some();
++         now
++      });
++      let left = entry.until.zip(entry.notice.duration).map(|(until, duration)| {
++         (until.saturating_duration_since(now).as_secs_f32()
++            / duration.as_secs_f32().max(f32::EPSILON))
++         .clamp(0.0, 1.0)
++      });
++      *slot = Some(VisibleBanner {
++         id: entry.id,
++         notice: Arc::clone(&entry.notice),
++         left,
++         opacity: if native_animation {
++            entrance_opacity(now.saturating_duration_since(entered))
++         } else {
++            1.0
++         },
++      });
++   }
++   (up, started)
++}
++
+ /// The newest banners still up, stacked in the window's bottom right corner
+ /// under a count of those waiting, or `None` when there are none.
+ ///
+@@ -505,44 +551,22 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
+ ///
+ /// Called during a GPUI render with its live `window` and `app` pointers.
+ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+-   let now = Instant::now();
+-   let (up, waiting): (Vec<_>, usize) = {
++   let native_animation = *NATIVE_ANIMATION.get()? && !window.is_null() && !app.is_null();
++   let (up, waiting) = {
+       let mut shown = shown();
+-      let waiting = shown.len().saturating_sub(MAX_SHOWN);
+-      let mut started = false;
+-      for entry in &mut shown[waiting..] {
+-         if entry.until.is_none()
+-            && let Some(duration) = entry.notice.duration
+-         {
+-            // A `durationMs` past what `Instant` holds stays until closed.
+-            entry.until = now.checked_add(duration);
+-            started |= entry.until.is_some();
+-         }
++      if shown.is_empty() {
++         return None;
+       }
+-      let up = shown[waiting..]
+-         .iter()
+-         .map(|shown| {
+-            let left = shown
+-               .until
+-               .zip(shown.notice.duration)
+-               .map(|(until, duration)| {
+-                  (until.saturating_duration_since(now).as_secs_f32()
+-                     / duration.as_secs_f32().max(f32::EPSILON))
+-                  .clamp(0.0, 1.0)
+-               });
+-            (shown.id, Arc::clone(&shown.notice), left)
+-         })
+-         .collect();
++      let waiting = shown.len().saturating_sub(MAX_SHOWN);
++      let (up, started) = snapshot(&mut shown, Instant::now(), native_animation);
+       drop(shown);
+       if started {
+          WAKE.notify_one();
+       }
+       (up, waiting)
+    };
+-   if up.is_empty() {
+-      return None;
+-   }
+-   let width = if up.iter().any(|(_, notice, _)| notice.actions.len() > 2) {
++   let up = up.iter().flatten();
++   let width = if up.clone().any(|card| card.notice.actions.len() > 2) {
+       WIDE
+    } else {
+       WIDTH
+@@ -557,19 +581,65 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+    // A press on a banner stays on it: under Settings lies its backdrop, which
+    // would close Settings, and elsewhere the chat.
+    crate::modal::swallow_presses(&mut stack);
++   let pal = sunbird_palette();
+    if waiting > 0 {
+-      stack = gpui::push_div(stack, waiting_pill(waiting)?);
++      stack = gpui::push_div(stack, waiting_pill(waiting, &pal)?);
+    }
+    let mut animating = false;
+-   for (slot, (id, notice, left)) in up.iter().enumerate() {
+-      if let Some(banner) = banner(slot, *id, notice, *left) {
++   for (slot, card) in up.enumerate() {
++      if let Some(banner) = banner(slot, card.id, &card.notice, card.left, card.opacity, &pal) {
+          stack = gpui::push_div(stack, banner);
+-         animating |= left.is_some_and(|left| left > 0.0);
++         animating |= card.opacity < 1.0;
+       }
+    }
+-   if animating {
++   if native_animation && animating {
+       // SAFETY: the render's live window and app, as supplied by the caller.
+       unsafe { crate::modal::request_animation_frame(window, app) };
+    }
+    Some(stack)
+ }
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      sync::Arc,
++      time::{Duration, Instant},
++   };
++
++   use super::{DURATION, ENTRANCE, MAX_SHOWN, Notice, Shown, entrance_opacity, snapshot};
++
++   #[test]
++   fn entrance_animation_reaches_full_opacity_and_stops() {
++      let start = entrance_opacity(Duration::ZERO);
++      let middle = entrance_opacity(ENTRANCE / 2);
++      assert!(start > 0.5 && middle > start && middle < 1.0);
++      assert_eq!(entrance_opacity(ENTRANCE), 1.0);
++      assert_eq!(entrance_opacity(ENTRANCE * 2), 1.0);
++   }
++
++   #[test]
++   fn queued_notification_gets_its_full_time_on_first_draw() {
++      let mut shown: [_; MAX_SHOWN + 1] = std::array::from_fn(|id| Shown {
++         id: id as u64,
++         notice: Arc::new(Notice::plain("Test", "Test notification", None)),
++         entered: None,
++         until: None,
++      });
++      let start = Instant::now();
++      let (_, started) = snapshot(&mut shown, start, true);
++      assert!(started);
++      assert_eq!(shown[0].entered, None);
++      assert_eq!(shown[1].until, start.checked_add(DURATION));
++
++      let later = start + Duration::from_secs(1);
++      let (up, started) = snapshot(&mut shown[..MAX_SHOWN], later, false);
++      assert!(started);
++      let waiting = up[0].as_ref().unwrap();
++      assert_eq!(waiting.id, 0);
++      assert_eq!(waiting.left, Some(1.0));
++      assert_eq!(waiting.opacity, 1.0);
++      assert_eq!(shown[0].until, later.checked_add(DURATION));
++      assert_eq!(shown[1].until, start.checked_add(DURATION));
++      assert!(!snapshot(&mut shown[..MAX_SHOWN], later, false).1);
++   }
++}
+diff --git a/crates/runtime-desktop/src/rows.rs b/crates/runtime-desktop/src/rows.rs
+index cd3e5cb..d5aacd9 100644
+--- a/crates/runtime-desktop/src/rows.rs
++++ b/crates/runtime-desktop/src/rows.rs
+@@ -8,6 +8,10 @@ use std::sync::{
+    LazyLock,
+    PoisonError,
+    RwLock,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
+ };
+
+ use crate::cache::BoundedCache;
+@@ -23,6 +27,29 @@ type Seen = (usize, Option<Arc<str>>);
+ static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
+    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_MESSAGES)));
+
++/// Whether the launcher's Optimization mode asked for messages to stay out
++/// of RAM (`SUNBIRD_DROP_MESSAGES=1`).
++fn drops() -> bool {
++   static DROPS: LazyLock<bool> = LazyLock::new(|| {
++      let drops = std::env::var("SUNBIRD_DROP_MESSAGES").is_ok_and(|value| value != "0");
++      if drops {
++         log::info!("message json: not keeping messages in RAM");
++      }
++      drops
++   });
++   *DROPS
++}
++
++/// Drops what was kept before the launcher asked for it, once.
++fn forget() {
++   static FORGOTTEN: AtomicBool = AtomicBool::new(false);
++   if !FORGOTTEN.swap(true, Ordering::Relaxed)
++      && let Ok(mut live) = LIVE.write()
++   {
++      live.clear();
++   }
++}
++
+ /// Notes the message a row is about to render. It is serialized once per
+ /// allocation: an edit replaces the shared `Message`, so a new address means
+ /// new content.
+@@ -31,6 +58,10 @@ static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
+ ///
+ /// `message` points to the live `Message` the row renders, for the call.
+ pub unsafe fn rendering(message: *const u8, id: u64) {
++   if drops() {
++      forget();
++      return;
++   }
+    if !crate::accessories::active() && !crate::members::HEADERS.active() {
+       return;
+    }
+@@ -51,5 +82,8 @@ pub unsafe fn rendering(message: *const u8, id: u64) {
+
+ /// The JSON of message `id` as its row last rendered it.
+ pub fn json(id: u64) -> Option<Arc<str>> {
++   if drops() {
++      return None;
++   }
+    LIVE.read().ok()?.get(id)?.1.clone()
+ }

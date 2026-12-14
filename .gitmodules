@@ -1,6 +1,0 @@
-[submodule "phoenix-installer"]
-	path = phoenix-installer
-	url = https://github.com/butucante-sys/phoenix-installer.git
-[submodule "sunbird"]
-	path = sunbird
-	url = https://github.com/sunbird-tools/sunbird.git
